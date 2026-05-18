@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # COS 760 Group 13 — Semantic Relatedness in African Languages
 
 **Semantic Relatedness Using SemRel Datasets: Cross-Lingual Sentence Similarity in Low-Resource African Languages**
@@ -109,3 +110,6 @@ python main.py --languages hau kin
 - Ousidhoum et al. (2024). SemRel2024: A collection of semantic textual relatedness datasets for 13 languages. *Findings of ACL 2024*.
 - Feng et al. (2020). Language-agnostic BERT sentence embedding. *arXiv:2007.01852*.
 - Ogueji et al. (2021). Small data? No problem! *1st Workshop on Multilingual Representation Learning*.
+=======
+# COS-760-Project-Semantic-Relatedness-Using-SemRel-Datasets
+>>>>>>> 9b34dbb36bb1de614767d694b1c98291ebe6ed5d
