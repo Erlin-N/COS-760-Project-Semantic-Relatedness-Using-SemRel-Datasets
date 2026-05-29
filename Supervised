@@ -1,0 +1,364 @@
+"""
+src/supervised.py
+-----------------
+Supervised per-language fine-tuning of LaBSE for SemRel2024.
+
+
+import gc
+import logging
+import os
+from typing import Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+import torch
+from scipy.stats import spearmanr
+from sentence_transformers import InputExample, SentenceTransformer, losses
+from torch.utils.data import DataLoader
+
+logger = logging.getLogger(__name__)
+
+# ── Constants ──────────────────────────────────────────────────────────────────
+
+BASE_MODEL_NAME = "sentence-transformers/LaBSE"
+CHECKPOINTS_DIR = "checkpoints"
+SUPERVISED_PREFIX = "labse_supervised"   # checkpoint sub-folder per language
+
+DEFAULT_EPOCHS     = 4
+DEFAULT_BATCH_SIZE = 8    # conservative to avoid OOM on free-tier GPUs
+DEFAULT_WARMUP_RATIO = 0.1
+
+
+# ── Helpers ────────────────────────────────────────────────────────────────────
+
+def _checkpoint_path(language_code: str) -> str:
+    """Return the local path where a supervised checkpoint is saved."""
+    return os.path.join(CHECKPOINTS_DIR, f"{SUPERVISED_PREFIX}_{language_code}")
+
+
+def _clear_gpu() -> None:
+    """Release unused GPU memory between language runs."""
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _cosine_similarity(e1: np.ndarray, e2: np.ndarray) -> float:
+    """Compute cosine similarity between two embedding vectors."""
+    denom = np.linalg.norm(e1) * np.linalg.norm(e2)
+    return float(np.dot(e1, e2) / denom) if denom > 0 else 0.0
+
+
+# ── Core functions ─────────────────────────────────────────────────────────────
+
+def prepare_training_examples(df: pd.DataFrame) -> List[InputExample]:
+    """
+    Convert a dataframe with columns [sentence1, sentence2, label]
+    into a list of InputExample objects for sentence-transformers.
+
+    Args:
+        df: DataFrame with 'sentence1', 'sentence2', and 'label' columns.
+            Labels must already be in [0, 1].
+
+    Returns:
+        List of InputExample objects.
+    """
+    examples = []
+    for _, row in df.iterrows():
+        examples.append(
+            InputExample(
+                texts=[str(row["sentence1"]), str(row["sentence2"])],
+                label=float(row["label"]),
+            )
+        )
+    return examples
+
+
+def finetune_model(
+    language_code: str,
+    language_name: str,
+    train_examples: List[InputExample],
+    epochs: int = DEFAULT_EPOCHS,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    warmup_ratio: float = DEFAULT_WARMUP_RATIO,
+    force_retrain: bool = False,
+) -> SentenceTransformer:
+    """
+    Fine-tune a fresh copy of LaBSE on one language's training data.
+
+    Saves the checkpoint to checkpoints/labse_supervised_<code>/.
+    If the checkpoint already exists and force_retrain=False, loads from disk.
+
+    Args:
+        language_code:  Short ISO code, e.g. 'amh'.
+        language_name:  Human-readable name for logging, e.g. 'Amharic'.
+        train_examples: Output of prepare_training_examples().
+        epochs:         Training epochs.
+        batch_size:     Examples per gradient update.
+        warmup_ratio:   Fraction of steps used for linear warmup.
+        force_retrain:  If True, retrain even when a checkpoint exists.
+
+    Returns:
+        Fine-tuned SentenceTransformer model (on CPU/GPU as available).
+    """
+    save_path = _checkpoint_path(language_code)
+    os.makedirs(CHECKPOINTS_DIR, exist_ok=True)
+
+    # ── Load from cache if available ──────────────────────────────────────────
+    if os.path.isdir(save_path) and not force_retrain:
+        logger.info(f"[{language_name}] Loading existing checkpoint: {save_path}")
+        return SentenceTransformer(save_path)
+
+    # ── Train from scratch ────────────────────────────────────────────────────
+    logger.info(
+        f"[{language_name}] Fine-tuning LaBSE | "
+        f"{len(train_examples)} examples | {epochs} epochs | batch {batch_size}"
+    )
+
+    # Always start from the public base model so each language is independent
+    model = SentenceTransformer(BASE_MODEL_NAME)
+
+    train_dataloader = DataLoader(
+        train_examples, shuffle=True, batch_size=batch_size
+    )
+    train_loss = losses.CosineSimilarityLoss(model)
+    warmup_steps = int(len(train_dataloader) * warmup_ratio)
+
+    model.fit(
+        train_objectives=[(train_dataloader, train_loss)],
+        epochs=epochs,
+        warmup_steps=warmup_steps,
+        show_progress_bar=True,
+    )
+
+    model.save(save_path)
+    logger.info(f"[{language_name}] Checkpoint saved → {save_path}")
+    return model
+
+
+def predict(model: SentenceTransformer, df: pd.DataFrame) -> np.ndarray:
+    """
+    Encode sentence pairs and return cosine similarity scores.
+
+    Args:
+        model: A loaded/fine-tuned SentenceTransformer.
+        df:    DataFrame with 'sentence1' and 'sentence2' columns.
+
+    Returns:
+        1-D numpy array of cosine similarity scores, one per row.
+    """
+    emb1 = model.encode(df["sentence1"].tolist(), show_progress_bar=False)
+    emb2 = model.encode(df["sentence2"].tolist(), show_progress_bar=False)
+
+    scores = np.array([
+        _cosine_similarity(e1, e2) for e1, e2 in zip(emb1, emb2)
+    ])
+    return scores
+
+
+def evaluate_split(
+    model: SentenceTransformer,
+    df: pd.DataFrame,
+    language_name: str,
+    split_name: str,
+) -> Optional[float]:
+    """
+    Compute Spearman ρ between model predictions and ground-truth labels.
+
+    Expects a 'label' column in df (values in [0, 1]).
+
+    Returns:
+        Spearman correlation coefficient, or None if labels are absent.
+    """
+    if "label" not in df.columns:
+        logger.warning(
+            f"[{language_name}] No 'label' column in {split_name} split — skipping."
+        )
+        return None
+
+    logger.info(
+        f"[{language_name}] Evaluating on {split_name} ({len(df)} pairs)..."
+    )
+    scores = predict(model, df)
+    rho, pval = spearmanr(scores, df["label"].values)
+    logger.info(f"[{language_name}] Spearman ρ = {rho:.4f}  (p = {pval:.4f})")
+    return float(rho)
+
+
+# ── Linguistic analysis ────────────────────────────────────────────────────────
+
+def compute_type_token_ratio(text_series: pd.Series) -> dict:
+    """
+    Compute vocabulary-level statistics for a series of texts.
+
+    Returns a dict with keys: ttr, unique_words, total_words.
+    """
+    all_words = [
+        word
+        for text in text_series
+        for word in str(text).lower().split()
+    ]
+    total   = len(all_words)
+    unique  = len(set(all_words))
+    ttr     = unique / total if total > 0 else 0.0
+    return {"ttr": ttr, "unique_words": unique, "total_words": total}
+
+
+def compute_avg_word_length(text_series: pd.Series) -> float:
+    """
+    Return the mean word length (in characters) across all texts.
+    Higher values suggest morphologically richer languages.
+    """
+    all_words = [
+        word
+        for text in text_series
+        for word in str(text).lower().split()
+    ]
+    return float(np.mean([len(w) for w in all_words])) if all_words else 0.0
+
+
+def compute_linguistic_stats(data: dict, languages: List[str]) -> pd.DataFrame:
+    """
+    Compute TTR and average word length for each language's training split.
+
+    Args:
+        data:      Nested dict: data[lang][split] = DataFrame.
+        languages: List of language codes.
+
+    Returns:
+        DataFrame with columns [language, ttr, unique_words, total_words,
+                                 avg_word_length].
+    """
+    rows = []
+    for lang in languages:
+        df_train = data[lang]["train"]
+        all_sentences = pd.concat([df_train["sentence1"], df_train["sentence2"]])
+        stats = compute_type_token_ratio(all_sentences)
+        stats["avg_word_length"] = compute_avg_word_length(all_sentences)
+        stats["language"] = lang
+        rows.append(stats)
+        logger.info(
+            f"[{lang}] TTR={stats['ttr']:.4f}  "
+            f"unique={stats['unique_words']}  total={stats['total_words']}  "
+            f"avg_word_len={stats['avg_word_length']:.3f}"
+        )
+
+    return pd.DataFrame(rows, columns=["language", "ttr", "unique_words",
+                                        "total_words", "avg_word_length"])
+
+
+# ── Error analysis ─────────────────────────────────────────────────────────────
+
+def _categorise_error(true_score: float, pred_score: float) -> str:
+    """
+    Assign an error category label based on the direction of the mistake.
+
+    Categories (same as those defined in the project proposal):
+        - 'Missed high-relatedness'        : human high, model low
+        - 'Over-predicted low-relatedness' : human low, model high
+        - 'Ambiguous/code-switching'       : all other large errors
+    """
+    if true_score >= 0.6 and pred_score < 0.4:
+        return "Missed high-relatedness"
+    if true_score <= 0.4 and pred_score > 0.6:
+        return "Over-predicted low-relatedness"
+    return "Ambiguous/code-switching"
+
+
+def error_analysis_supervised(
+    model: SentenceTransformer,
+    df: pd.DataFrame,
+    language_code: str,
+    n_top: int = 30,
+) -> pd.DataFrame:
+    """
+    Identify the n_top highest-error sentence pairs and categorise them.
+
+    Args:
+        model:         Fine-tuned SentenceTransformer.
+        df:            DataFrame with sentence1, sentence2, label columns.
+        language_code: Used only for logging.
+        n_top:         How many error pairs to return.
+
+    Returns:
+        DataFrame with columns [sentence1, sentence2, label,
+                                  predicted_score, error, error_type],
+        sorted descending by error.
+    """
+    df = df.copy()
+    df["predicted_score"] = predict(model, df)
+    df["error"] = (df["predicted_score"] - df["label"]).abs()
+
+    top = df.nlargest(n_top, "error").copy()
+    top["error_type"] = top.apply(
+        lambda r: _categorise_error(r["label"], r["predicted_score"]), axis=1
+    )
+    logger.info(
+        f"[{language_code}] Top-{n_top} error breakdown:\n"
+        + top["error_type"].value_counts().to_string()
+    )
+    return top[["sentence1", "sentence2", "label",
+                "predicted_score", "error", "error_type"]].reset_index(drop=True)
+
+
+# ── Public pipeline entry-point ────────────────────────────────────────────────
+
+def run_supervised(
+    data: dict,
+    languages: List[str],
+    epochs: int = DEFAULT_EPOCHS,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    force_retrain: bool = False,
+) -> Dict[str, np.ndarray]:
+    """
+    Fine-tune LaBSE on each language's training split and return test predictions.
+
+    This is the function called by main.py.
+
+    Args:
+        data:          Nested dict: data[lang][split] = DataFrame.
+                       DataFrames must have columns sentence1, sentence2, label.
+        languages:     List of language codes to process.
+        epochs:        Training epochs per language.
+        batch_size:    Batch size per gradient step.
+        force_retrain: Re-train even when a saved checkpoint exists.
+
+    Returns:
+        Dict mapping language code → numpy array of cosine similarity scores
+        for the test split, in the same row order as data[lang]['test'].
+    """
+    predictions: Dict[str, np.ndarray] = {}
+
+    for lang in languages:
+        _clear_gpu()
+
+        lang_name = lang.upper()   # fallback display name
+        df_train  = data[lang]["train"]
+        df_test   = data[lang]["test"]
+
+        # ── Prepare training examples ─────────────────────────────────────────
+        examples = prepare_training_examples(df_train)
+
+        # ── Fine-tune (or load cached checkpoint) ─────────────────────────────
+        model = finetune_model(
+            language_code=lang,
+            language_name=lang_name,
+            train_examples=examples,
+            epochs=epochs,
+            batch_size=batch_size,
+            force_retrain=force_retrain,
+        )
+
+        # ── Optional dev evaluation (logged but not returned) ─────────────────
+        if "dev" in data[lang]:
+            evaluate_split(model, data[lang]["dev"], lang_name, "dev")
+
+        # ── Test predictions ──────────────────────────────────────────────────
+        logger.info(f"[{lang_name}] Predicting on test split ({len(df_test)} pairs)...")
+        predictions[lang] = predict(model, df_test)
+
+        # ── Free GPU memory before next language ──────────────────────────────
+        del model
+        _clear_gpu()
+
+    return predictions
